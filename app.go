@@ -41,6 +41,7 @@ func New(opts ...Option) *App {
 		ctx:              context.Background(),
 		sigs:             []os.Signal{syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGINT},
 		registrarTimeout: 10 * time.Second,
+		stopTimeout:      10 * time.Second,
 	}
 	if id, err := uuid.NewUUID(); err == nil {
 		o.id = id.String()
@@ -119,10 +120,14 @@ func (a *App) Run() error {
 	wg.Wait()
 	if a.opts.registrar != nil {
 		rctx, rcancel := context.WithTimeout(ctx, a.opts.registrarTimeout)
-		defer rcancel()
 		if err = a.opts.registrar.Register(rctx, instance); err != nil {
+			rcancel()
+			// rollback: stop the servers that have already been started
+			a.cancel()
+			_ = eg.Wait()
 			return err
 		}
+		rcancel()
 	}
 	for _, fn := range a.opts.afterStart {
 		if err = fn(sctx); err != nil {
@@ -145,7 +150,7 @@ func (a *App) Run() error {
 	}
 	err = nil
 	for _, fn := range a.opts.afterStop {
-		err = fn(sctx)
+		err = errors.Join(err, fn(sctx))
 	}
 	return err
 }
@@ -154,7 +159,7 @@ func (a *App) Run() error {
 func (a *App) Stop() (err error) {
 	sctx := NewContext(a.ctx, a)
 	for _, fn := range a.opts.beforeStop {
-		err = fn(sctx)
+		err = errors.Join(err, fn(sctx))
 	}
 
 	a.mu.Lock()
@@ -163,8 +168,11 @@ func (a *App) Stop() (err error) {
 	if a.opts.registrar != nil && instance != nil {
 		ctx, cancel := context.WithTimeout(NewContext(a.ctx, a), a.opts.registrarTimeout)
 		defer cancel()
-		if err = a.opts.registrar.Deregister(ctx, instance); err != nil {
-			return err
+		if derr := a.opts.registrar.Deregister(ctx, instance); derr != nil {
+			// Deregister failure must not block the shutdown, otherwise
+			// in-flight requests would wait until the kill grace period.
+			log.Warn("failed to deregister instance, continuing shutdown", "error", derr)
+			err = errors.Join(err, derr)
 		}
 	}
 	if a.cancel != nil {

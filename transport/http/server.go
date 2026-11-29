@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -128,6 +129,16 @@ func Listener(lis net.Listener) ServerOption {
 	}
 }
 
+// DrainDelay with server drain delay.
+// During graceful shutdown the server keeps serving for this delay while
+// rejecting new requests with 503 and "Connection: close", so that clients
+// can retry other instances before the listener is closed.
+func DrainDelay(d time.Duration) ServerOption {
+	return func(s *Server) {
+		s.drainDelay = d
+	}
+}
+
 // PathPrefix with mux's PathPrefix, router will be replaced by a subrouter that start with prefix.
 func PathPrefix(prefix string) ServerOption {
 	return func(s *Server) {
@@ -166,6 +177,8 @@ type Server struct {
 	ene         EncodeErrorFunc
 	strictSlash bool
 	router      *mux.Router
+	draining    atomic.Bool
+	drainDelay  time.Duration
 }
 
 // NewServer creates an HTTP server by options.
@@ -174,6 +187,7 @@ func NewServer(opts ...ServerOption) *Server {
 		network:     "tcp",
 		address:     ":0",
 		timeout:     1 * time.Second,
+		drainDelay:  2 * time.Second,
 		middleware:  matcher.New(),
 		decVars:     DefaultRequestVars,
 		decQuery:    DefaultRequestQuery,
@@ -191,10 +205,23 @@ func NewServer(opts ...ServerOption) *Server {
 	srv.router.StrictSlash(srv.strictSlash)
 	srv.router.Use(srv.filter())
 	srv.Server = &http.Server{
-		Handler:   FilterChain(srv.filters...)(srv.router),
+		Handler:   srv.drainHandler(FilterChain(srv.filters...)(srv.router)),
 		TLSConfig: srv.tlsConf,
 	}
 	return srv
+}
+
+// drainHandler rejects new requests with 503 while the server is draining,
+// asking clients to close the connection and retry another instance.
+func (s *Server) drainHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Use uses a service middleware with selector.
@@ -337,6 +364,17 @@ func (s *Server) Start(ctx context.Context) error {
 // Stop stop the HTTP server.
 func (s *Server) Stop(ctx context.Context) error {
 	log.Info("[HTTP] server stopping")
+	s.draining.Store(true)
+	if s.drainDelay > 0 {
+		// Keep serving in-flight requests while rejecting new ones, but
+		// always leave the remaining ctx budget to Shutdown.
+		timer := time.NewTimer(s.drainDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
 	err := s.Shutdown(ctx)
 	if err != nil {
 		if ctx.Err() != nil {

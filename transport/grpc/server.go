@@ -92,6 +92,16 @@ func Listener(lis net.Listener) ServerOption {
 	}
 }
 
+// DrainDelay with server drain delay.
+// During graceful shutdown the server reports NOT_SERVING and keeps serving
+// in-flight requests for this delay, so that clients can move to other
+// instances before the listener is closed.
+func DrainDelay(d time.Duration) ServerOption {
+	return func(s *Server) {
+		s.drainDelay = d
+	}
+}
+
 // UnaryInterceptor returns a ServerOption that sets the UnaryServerInterceptor for the server.
 func UnaryInterceptor(in ...grpc.UnaryServerInterceptor) ServerOption {
 	return func(s *Server) {
@@ -140,6 +150,7 @@ type Server struct {
 	customHealth      bool
 	adminClean        func()
 	disableReflection bool
+	drainDelay        time.Duration
 }
 
 // NewServer creates a gRPC server by options.
@@ -149,6 +160,7 @@ func NewServer(opts ...ServerOption) *Server {
 		network:          "tcp",
 		address:          ":0",
 		timeout:          1 * time.Second,
+		drainDelay:       2 * time.Second,
 		health:           health.NewServer(),
 		middleware:       matcher.New(),
 		streamMiddleware: matcher.New(),
@@ -228,7 +240,19 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.adminClean != nil {
 		s.adminClean()
 	}
+	// Report NOT_SERVING so health-aware clients stop routing new requests.
 	s.health.Shutdown()
+
+	if s.drainDelay > 0 {
+		// Keep serving in-flight requests while clients move away, but
+		// always leave the remaining ctx budget to GracefulStop.
+		timer := time.NewTimer(s.drainDelay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -239,11 +263,12 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	select {
 	case <-done:
+		return nil
 	case <-ctx.Done():
 		log.Warn("[gRPC] server couldn't stop gracefully in time, doing force stop")
 		s.Server.Stop()
+		return ctx.Err()
 	}
-	return nil
 }
 
 func (s *Server) listenAndEndpoint() error {

@@ -462,7 +462,11 @@ func TestStop(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 
 			err = s.Stop(tt.ctx)
-			if err != nil {
+			if tt.wantForceStop {
+				if err == nil {
+					t.Error("Expected error on force stop, got nil")
+				}
+			} else if err != nil {
 				t.Errorf("Expected no error, got %v", err)
 				return
 			}

@@ -388,6 +388,69 @@ func TestMethodNotAllowedHandler(t *testing.T) {
 	}
 }
 
+func TestDrain(t *testing.T) {
+	srv := NewServer(DrainDelay(500 * time.Millisecond))
+	srv.HandleFunc("/sleep", func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ctx := context.Background()
+	go func() {
+		if err := srv.Start(ctx); err != nil {
+			t.Errorf("server error: %v", err)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	e, err := srv.Endpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "http://" + e.Host
+
+	// in-flight request started before the drain
+	inflight := make(chan int, 1)
+	go func() {
+		resp, err := http.Get(base + "/sleep")
+		if err != nil {
+			t.Errorf("in-flight request failed: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		inflight <- resp.StatusCode
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- srv.Stop(context.Background())
+	}()
+	time.Sleep(100 * time.Millisecond) // now draining
+
+	resp, err := http.Get(base + "/ping")
+	if err != nil {
+		t.Fatalf("request during drain failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("expected 503 during drain, got %d", resp.StatusCode)
+	}
+	if resp.Close != true && resp.Header.Get("Connection") != "close" {
+		t.Errorf("expected Connection: close, got %q", resp.Header.Get("Connection"))
+	}
+
+	if code := <-inflight; code != http.StatusOK {
+		t.Errorf("expected in-flight request to finish with 200, got %d", code)
+	}
+	if err := <-stopped; err != nil {
+		t.Errorf("expected no stop error, got %v", err)
+	}
+}
+
 func TestStop(t *testing.T) {
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()

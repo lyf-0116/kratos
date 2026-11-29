@@ -298,3 +298,79 @@ func TestApp_ContextCanceled(t *testing.T) {
 	time.AfterFunc(time.Millisecond*10, stop)
 	_ = app.Run()
 }
+
+type failDeregisterRegistry struct {
+	mockRegistry
+}
+
+func (r *failDeregisterRegistry) Deregister(_ context.Context, _ *registry.ServiceInstance) error {
+	return errors.New("deregister failed")
+}
+
+func TestApp_StopDeregisterFailure(t *testing.T) {
+	// Deregister failure must not block the shutdown of servers.
+	stopped := make(chan struct{})
+	stopFn := func(_ context.Context) error {
+		close(stopped)
+		return nil
+	}
+	hookErr1 := errors.New("hook1")
+	hookErr2 := errors.New("hook2")
+	app := New(
+		Name("kratos"),
+		Server(&mockServer{stopFn: stopFn}),
+		Registrar(&failDeregisterRegistry{mockRegistry{service: make(map[string]*registry.ServiceInstance)}}),
+		BeforeStop(func(_ context.Context) error { return hookErr1 }),
+		BeforeStop(func(_ context.Context) error { return hookErr2 }),
+	)
+	done := make(chan error, 1)
+	go func() {
+		done <- app.Run()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := app.Stop(); err == nil {
+		t.Fatal("expected aggregated error from Stop")
+	} else {
+		for _, want := range []error{hookErr1, hookErr2} {
+			if !errors.Is(err, want) {
+				t.Fatalf("expected Stop error to contain %v, got %v", want, err)
+			}
+		}
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server was not stopped after deregister failure")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil from Run, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("app.Run did not return after deregister failure")
+	}
+}
+
+func TestApp_RegisterFailureRollback(t *testing.T) {
+	// When Register fails, servers that were already started must be stopped.
+	stopped := make(chan struct{})
+	stopFn := func(_ context.Context) error {
+		close(stopped)
+		return nil
+	}
+	app := New(
+		Server(&mockServer{stopFn: stopFn}),
+		Registrar(&mockRegistry{service: make(map[string]*registry.ServiceInstance)}),
+		// empty id makes mockRegistry.Register fail
+		ID(""),
+	)
+	if err := app.Run(); err == nil {
+		t.Fatal("expected register error from Run")
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("server was not stopped after register failure")
+	}
+}
