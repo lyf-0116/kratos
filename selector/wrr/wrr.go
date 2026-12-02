@@ -26,6 +26,7 @@ type Balancer struct {
 	mu            sync.Mutex
 	currentWeight map[string]float64
 	lastNodes     []selector.WeightedNode
+	sticky        *selector.StickyStore
 }
 
 // equalNodes checks if two slices of WeightedNode contain the same nodes
@@ -56,9 +57,19 @@ func New(opts ...Option) selector.Selector {
 }
 
 // Pick is pick a weighted node.
-func (p *Balancer) Pick(_ context.Context, nodes []selector.WeightedNode) (selector.WeightedNode, selector.DoneFunc, error) {
+func (p *Balancer) Pick(ctx context.Context, nodes []selector.WeightedNode) (selector.WeightedNode, selector.DoneFunc, error) {
 	if len(nodes) == 0 {
 		return nil, nil, selector.ErrNoAvailable
+	}
+
+	if key, ok := selector.StickyKeyFromContext(ctx); ok {
+		p.mu.Lock()
+		if stuck, hit := p.sticky.Lookup(key, nodes); hit {
+			done := stuck.Pick()
+			p.mu.Unlock()
+			return stuck, done, nil
+		}
+		p.mu.Unlock()
 	}
 
 	p.mu.Lock()
@@ -102,8 +113,19 @@ func (p *Balancer) Pick(_ context.Context, nodes []selector.WeightedNode) (selec
 	}
 	p.currentWeight[selected.Address()] = selectWeight - totalWeight
 
+	if key, ok := selector.StickyKeyFromContext(ctx); ok {
+		p.sticky.Bind(key, selected)
+	}
+
 	d := selected.Pick()
 	return selected, d, nil
+}
+
+// Rebalance invalidates sticky bindings against the freshly applied nodes.
+func (p *Balancer) Rebalance(nodes []selector.WeightedNode) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sticky.Reconcile(nodes)
 }
 
 // NewBuilder returns a selector builder with wrr balancer
@@ -123,5 +145,8 @@ type Builder struct{}
 
 // Build creates Balancer
 func (b *Builder) Build() selector.Balancer {
-	return &Balancer{currentWeight: make(map[string]float64)}
+	return &Balancer{
+		currentWeight: make(map[string]float64),
+		sticky:        selector.NewStickyStore(),
+	}
 }

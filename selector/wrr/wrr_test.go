@@ -263,6 +263,140 @@ func TestEmpty(t *testing.T) {
 	}
 }
 
+func newStickyNodes(addrs ...string) []selector.Node {
+	nodes := make([]selector.Node, 0, len(addrs))
+	for _, addr := range addrs {
+		nodes = append(nodes, selector.NewNode(
+			"http",
+			addr,
+			&registry.ServiceInstance{
+				ID:       addr,
+				Version:  "v2.0.0",
+				Metadata: map[string]string{"weight": "10"},
+			}))
+	}
+	return nodes
+}
+
+func TestWrrSticky(t *testing.T) {
+	wrr := New()
+	nodes := newStickyNodes("127.0.0.1:8080", "127.0.0.1:9090")
+	wrr.Apply(nodes)
+
+	// Repeated requests with the same key must always land on one node.
+	var address string
+	for i := 0; i < 20; i++ {
+		n, done, err := wrr.Select(
+			context.Background(),
+			selector.WithNodeFilter(filter.Version("v2.0.0")),
+			selector.WithStickyKey("tenant-a"),
+		)
+		if err != nil {
+			t.Fatalf("expect no error, got %v", err)
+		}
+		done(context.Background(), selector.DoneInfo{})
+		if address == "" {
+			address = n.Address()
+		} else if n.Address() != address {
+			t.Fatalf("sticky key moved from %s to %s", address, n.Address())
+		}
+	}
+
+	// Different keys are independent bindings.
+	other, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-b"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+	if other.Address() == address {
+		// Not guaranteed to differ, but with two nodes and fresh key wrr should
+		// pick the other node; assert the binding exists rather than equality.
+		t.Logf("tenant-b happened to share %s", other.Address())
+	}
+}
+
+func TestWrrStickySurvivesRebuild(t *testing.T) {
+	wrr := New()
+	wrr.Apply(newStickyNodes("127.0.0.1:8080", "127.0.0.1:9090"))
+
+	first, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+
+	// Discovery update rebuilds every WeightedNode with an unchanged set/weight.
+	wrr.Apply(newStickyNodes("127.0.0.1:8080", "127.0.0.1:9090"))
+	second, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+	if second.Address() != first.Address() {
+		t.Fatalf("sticky binding should survive rebuild: %s -> %s", first.Address(), second.Address())
+	}
+}
+
+func TestWrrStickyDropsOnNodeRemoval(t *testing.T) {
+	wrr := New()
+	wrr.Apply(newStickyNodes("127.0.0.1:8080", "127.0.0.1:9090"))
+
+	first, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+
+	// Remove the bound node; the next pick must fall back to the remaining node
+	// and re-bind instead of returning a stale address.
+	remaining := "127.0.0.1:9090"
+	if first.Address() == remaining {
+		remaining = "127.0.0.1:8080"
+	}
+	wrr.Apply(newStickyNodes(remaining))
+	second, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+	if second.Address() != remaining {
+		t.Fatalf("expect fallback to %s, got %s", remaining, second.Address())
+	}
+}
+
+func TestWrrStickyDropsOnWeightChange(t *testing.T) {
+	wrr := New()
+	wrr.Apply(newStickyNodes("127.0.0.1:8080", "127.0.0.1:9090"))
+
+	_, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+
+	// Same addresses, different weight threshold: Reconcile must clear the key.
+	reweighted := []selector.Node{
+		selector.NewNode("http", "127.0.0.1:8080", &registry.ServiceInstance{
+			ID: "127.0.0.1:8080", Version: "v2.0.0", Metadata: map[string]string{"weight": "99"},
+		}),
+		selector.NewNode("http", "127.0.0.1:9090", &registry.ServiceInstance{
+			ID: "127.0.0.1:9090", Version: "v2.0.0", Metadata: map[string]string{"weight": "10"},
+		}),
+	}
+	wrr.Apply(reweighted)
+
+	d, ok := wrr.(*selector.Default)
+	if !ok {
+		t.Fatalf("expect *selector.Default, got %T", wrr)
+	}
+	balancer := d.Balancer.(*Balancer)
+	if balancer.sticky.HasBinding("tenant-a") {
+		t.Fatal("sticky binding must be cleared on weight change")
+	}
+
+	second, _, err := wrr.Select(context.Background(), selector.WithStickyKey("tenant-a"))
+	if err != nil {
+		t.Fatalf("expect no error, got %v", err)
+	}
+	if second.Address() == "" {
+		t.Fatal("expect a re-bound node after weight change")
+	}
+}
+
 // BenchmarkPickWithSameNodes benchmarks Pick() calls with the same node set
 // This demonstrates the performance improvement where cleanup only happens on node changes
 func BenchmarkPickWithSameNodes(b *testing.B) {

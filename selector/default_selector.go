@@ -31,6 +31,9 @@ func (d *Default) Select(ctx context.Context, opts ...SelectOption) (selected No
 	for _, o := range opts {
 		o(&options)
 	}
+	if options.StickyKey != "" {
+		ctx = NewStickyContext(ctx, options.StickyKey)
+	}
 	if len(options.NodeFilters) > 0 {
 		newNodes := make([]Node, len(nodes))
 		for i, wc := range nodes {
@@ -69,6 +72,9 @@ func (d *Default) Apply(nodes []Node) {
 	}
 	// TODO: Do not delete unchanged nodes
 	d.nodes.Store(weightedNodes)
+	if rebalancer, ok := d.Balancer.(StickyRebalancer); ok {
+		rebalancer.Rebalance(weightedNodes)
+	}
 }
 
 // DefaultBuilder is de
