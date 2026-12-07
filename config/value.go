@@ -35,6 +35,22 @@ type atomicValue struct {
 	atomic.Value
 }
 
+type atomicValueBox struct {
+	value any
+}
+
+func (v *atomicValue) Load() any {
+	box, ok := v.Value.Load().(*atomicValueBox)
+	if !ok || box == nil {
+		return nil
+	}
+	return box.value
+}
+
+func (v *atomicValue) Store(value any) {
+	v.Value.Store(&atomicValueBox{value: value})
+}
+
 func (v *atomicValue) typeAssertError() error {
 	return fmt.Errorf("type assert to %v failed", reflect.TypeOf(v.Load()))
 }

@@ -41,6 +41,32 @@ func (r *reader) Merge(kvs ...*KeyValue) error {
 	if err != nil {
 		return err
 	}
+	if err := r.mergeKeyValues(merged, kvs...); err != nil {
+		return err
+	}
+	r.lock.Lock()
+	r.values = merged
+	r.lock.Unlock()
+	return nil
+}
+
+// ReplaceSources rebuilds the merged view from complete source snapshots in
+// their original registration order. Unlike Merge, it does not retain keys
+// that were removed from an updated source.
+func (r *reader) ReplaceSources(sources [][]*KeyValue) error {
+	merged := make(map[string]any)
+	for _, kvs := range sources {
+		if err := r.mergeKeyValues(merged, kvs...); err != nil {
+			return err
+		}
+	}
+	r.lock.Lock()
+	r.values = merged
+	r.lock.Unlock()
+	return nil
+}
+
+func (r *reader) mergeKeyValues(merged map[string]any, kvs ...*KeyValue) error {
 	for _, kv := range kvs {
 		next := make(map[string]any)
 		if err := r.opts.decoder(kv, next); err != nil {
@@ -52,9 +78,6 @@ func (r *reader) Merge(kvs ...*KeyValue) error {
 			return err
 		}
 	}
-	r.lock.Lock()
-	r.values = merged
-	r.lock.Unlock()
 	return nil
 }
 
