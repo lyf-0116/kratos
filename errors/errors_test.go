@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -145,5 +146,46 @@ func TestOther(t *testing.T) {
 	}
 	if cerr := Clone(nil); cerr != nil {
 		t.Errorf("Clone(nil) = %v, want %v", Clone(err400), err400)
+	}
+}
+
+func TestGRPCRoundTrip(t *testing.T) {
+	for _, code := range []int{400, 401, 403, 404, 409, 412, 422, 429, 499, 500, 501, 503, 504} {
+		err := New(code, "REASON", "message").WithMetadata(map[string]string{"foo": "bar"})
+		gs := err.GRPCStatus()
+		// The ErrorInfo detail must stay available so that downstream SDKs
+		// keep parsing reason and metadata as before.
+		var errInfo *errdetails.ErrorInfo
+		for _, d := range gs.Details() {
+			if ei, ok := d.(*errdetails.ErrorInfo); ok {
+				errInfo = ei
+			}
+		}
+		if errInfo == nil {
+			t.Fatalf("code %d: ErrorInfo detail missing", code)
+		}
+		if errInfo.Reason != "REASON" || errInfo.Metadata["foo"] != "bar" {
+			t.Errorf("code %d: ErrorInfo = %+v", code, errInfo)
+		}
+		se := FromError(gs.Err())
+		if se.Code != int32(code) || se.Reason != "REASON" || se.Message != "message" || se.Metadata["foo"] != "bar" {
+			t.Errorf("code %d: round trip got %+v", code, se)
+		}
+	}
+}
+
+func TestGRPCCodePreserved(t *testing.T) {
+	for _, code := range []codes.Code{codes.AlreadyExists, codes.Aborted, codes.OutOfRange, codes.DataLoss} {
+		se := FromError(status.Error(code, "boom"))
+		if got := se.GRPCStatus().Code(); got != code {
+			t.Errorf("gRPC code %v became %v after a round trip", code, got)
+		}
+	}
+	// AlreadyExists and Aborted share the HTTP mapping (409) but must stay
+	// distinct when converted back to gRPC statuses.
+	exists := FromError(status.Error(codes.AlreadyExists, "boom"))
+	aborted := FromError(status.Error(codes.Aborted, "boom"))
+	if exists.GRPCStatus().Code() == aborted.GRPCStatus().Code() {
+		t.Errorf("AlreadyExists and Aborted collapsed into %v", exists.GRPCStatus().Code())
 	}
 }

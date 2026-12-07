@@ -386,6 +386,33 @@ func TestDefaultErrorDecoder(t *testing.T) {
 	}
 }
 
+func TestDefaultErrorDecoderBodyCode(t *testing.T) {
+	// A gateway may rewrite the outer HTTP status; the code carried in the
+	// error body is the original business code and must win.
+	resp := &http.Response{
+		Header:     make(http.Header),
+		StatusCode: http.StatusBadGateway,
+		Body:       io.NopCloser(bytes.NewBufferString(`{"code":422, "message": "hi", "reason": "FOO", "metadata": {"k": "v"}}`)),
+	}
+	err := DefaultErrorDecoder(context.TODO(), resp)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	se := err.(*kratoserrors.Error)
+	if se.Code != int32(http.StatusUnprocessableEntity) {
+		t.Errorf("expected %v, got %v", http.StatusUnprocessableEntity, se.Code)
+	}
+	if se.Message != "hi" {
+		t.Errorf("expected %v, got %v", "hi", se.Message)
+	}
+	if se.Reason != "FOO" {
+		t.Errorf("expected %v, got %v", "FOO", se.Reason)
+	}
+	if se.Metadata["k"] != "v" {
+		t.Errorf("expected %v, got %v", "v", se.Metadata["k"])
+	}
+}
+
 func TestCodecForResponse(t *testing.T) {
 	resp := &http.Response{Header: make(http.Header)}
 	resp.Header.Set("Content-Type", "application/xml")

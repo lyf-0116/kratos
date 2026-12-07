@@ -250,6 +250,43 @@ func TestDefaultErrorEncoder(t *testing.T) {
 	}
 }
 
+func TestErrorRoundTripDualStack(t *testing.T) {
+	for _, code := range []int{400, 401, 403, 404, 409, 412, 422, 429, 499, 500, 501, 503, 504} {
+		src := errors.New(code, "REASON", "message").WithMetadata(map[string]string{"foo": "bar"})
+
+		// First hop: the service returns the error over gRPC.
+		grpcErr := errors.FromError(src.GRPCStatus().Err())
+
+		// Second hop: a gateway converts it to an HTTP error response.
+		w := &mockResponseWriter{header: make(http.Header)}
+		r, _ := http.NewRequest(http.MethodGet, "", nil)
+		r.Header.Set("Accept", "application/json")
+		DefaultErrorEncoder(w, r, grpcErr)
+		resp := &http.Response{
+			Header:     w.Header(),
+			StatusCode: w.StatusCode,
+			Body:       io.NopCloser(bytes.NewReader(w.Data)),
+		}
+		httpErr := errors.FromError(DefaultErrorDecoder(context.Background(), resp))
+
+		// Third hop: the error crosses one more gRPC boundary on its way back.
+		back := errors.FromError(httpErr.GRPCStatus().Err())
+
+		if back.Code != int32(code) {
+			t.Errorf("code %d: got code %d after three hops", code, back.Code)
+		}
+		if back.Reason != "REASON" {
+			t.Errorf("code %d: got reason %q after three hops", code, back.Reason)
+		}
+		if back.Message != "message" {
+			t.Errorf("code %d: got message %q after three hops", code, back.Message)
+		}
+		if back.Metadata["foo"] != "bar" {
+			t.Errorf("code %d: got metadata %v after three hops", code, back.Metadata)
+		}
+	}
+}
+
 func TestDefaultErrorEncoderRedirect(t *testing.T) {
 	w := &mockResponseWriter{header: make(http.Header)}
 	r, _ := http.NewRequest(http.MethodGet, "/test", nil)

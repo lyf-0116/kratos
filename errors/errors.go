@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	httpstatus "github.com/go-kratos/kratos/v3/transport/http/status"
@@ -23,6 +24,12 @@ const (
 type Error struct {
 	Status
 	cause error
+	// grpcCode records the original gRPC status code when the error was
+	// converted from a gRPC status, so that converting it back does not
+	// lose codes that share one HTTP mapping (e.g. AlreadyExists and
+	// Aborted are both mapped to 409). The zero value (codes.OK) means
+	// no original gRPC code was recorded.
+	grpcCode codes.Code
 }
 
 func (e *Error) Error() string {
@@ -56,11 +63,21 @@ func (e *Error) WithMetadata(md map[string]string) *Error {
 
 // GRPCStatus returns the Status represented by se.
 func (e *Error) GRPCStatus() *status.Status {
-	s, _ := status.New(httpstatus.ToGRPCCode(int(e.Code)), e.Message).
-		WithDetails(&errdetails.ErrorInfo{
-			Reason:   e.Reason,
-			Metadata: e.Metadata,
-		})
+	code := httpstatus.ToGRPCCode(int(e.Code))
+	if e.grpcCode != codes.OK {
+		code = e.grpcCode
+	}
+	s, _ := status.New(code, e.Message).
+		WithDetails(
+			&errdetails.ErrorInfo{
+				Reason:   e.Reason,
+				Metadata: e.Metadata,
+			},
+			// Attach the full Status as well, so that the exact code,
+			// reason, message and metadata survive a gRPC round trip
+			// even when the code has no exact gRPC mapping (e.g. 422).
+			&e.Status,
+		)
 	return s
 }
 
@@ -113,7 +130,8 @@ func Clone(err *Error) *Error {
 		metadata[k] = v
 	}
 	return &Error{
-		cause: err.cause,
+		cause:    err.cause,
+		grpcCode: err.grpcCode,
 		Status: Status{
 			Code:     err.Code,
 			Reason:   err.Reason,
@@ -141,12 +159,29 @@ func FromError(err error) *Error {
 		UnknownReason,
 		gs.Message(),
 	)
+	// Record the original gRPC code so that converting the error back to
+	// a gRPC status stays faithful to the peer instead of collapsing codes
+	// that share one HTTP mapping (e.g. AlreadyExists and Aborted).
+	ret.grpcCode = gs.Code()
+	var errInfo *errdetails.ErrorInfo
 	for _, detail := range gs.Details() {
 		switch d := detail.(type) {
-		case *errdetails.ErrorInfo:
+		case *Status:
+			// The peer attached its full Status; restore the exact code,
+			// reason, message and metadata it sent.
+			ret.Code = d.Code
 			ret.Reason = d.Reason
+			ret.Message = d.Message
 			return ret.WithMetadata(d.Metadata)
+		case *errdetails.ErrorInfo:
+			if errInfo == nil {
+				errInfo = d
+			}
 		}
+	}
+	if errInfo != nil {
+		ret.Reason = errInfo.Reason
+		return ret.WithMetadata(errInfo.Metadata)
 	}
 	return ret
 }

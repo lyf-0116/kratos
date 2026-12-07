@@ -384,7 +384,13 @@ func DefaultErrorDecoder(_ context.Context, res *http.Response) error {
 	if err == nil {
 		e := new(errors.Error)
 		if err = CodecForResponse(res).Unmarshal(data, e); err == nil {
-			e.Code = int32(res.StatusCode)
+			// Prefer the code carried in the error body: it preserves the
+			// original business code across gateways that may rewrite the
+			// outer HTTP status. Fall back to the response status when the
+			// body does not carry a valid HTTP status code.
+			if e.Code < 100 || e.Code > 999 { //nolint:mnd
+				e.Code = int32(res.StatusCode)
+			}
 			return e
 		}
 	}
