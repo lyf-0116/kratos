@@ -185,7 +185,7 @@ func TestVerifyNewAddress(t *testing.T) {
 		assert.Equal(t, "new@example.com", messages[0].Recipient)
 	})
 
-	t.Run("case=previous pending changes are deleted on new submission", func(t *testing.T) {
+	t.Run("case=previous pending changes are kept on new submission", func(t *testing.T) {
 		t.Parallel()
 		ctx, h, reg := setup(t)
 
@@ -255,9 +255,19 @@ func TestVerifyNewAddress(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "new2@example.com", ptc2.NewAddressValue)
 
-		// The first pending change should have been deleted.
-		_, err = reg.PendingTraitsChangePersister().GetPendingTraitsChangeByVerificationFlow(ctx, vfID1)
-		require.Error(t, err, "first pending change should have been deleted")
+		// The first pending change must still resolve: the verification code
+		// sent for the first submission has to keep matching its own pending
+		// change even after a second change was submitted.
+		ptc1Again, err := reg.PendingTraitsChangePersister().GetPendingTraitsChangeByVerificationFlow(ctx, vfID1)
+		require.NoError(t, err, "first pending change must survive a second submission")
+		assert.Equal(t, ptc1.ID, ptc1Again.ID)
+		assert.Equal(t, "new1@example.com", ptc1Again.NewAddressValue)
+
+		// Both pending changes carry a traits patch scoped to their own delta.
+		require.NotEmpty(t, ptc1Again.TraitsPatch)
+		require.NotEmpty(t, ptc2.TraitsPatch)
+		assert.JSONEq(t, `{"email":"new1@example.com"}`, string(ptc1Again.TraitsPatch))
+		assert.JSONEq(t, `{"email":"new2@example.com"}`, string(ptc2.TraitsPatch))
 	})
 
 	t.Run("case=correctly detects change with two email addresses", func(t *testing.T) {

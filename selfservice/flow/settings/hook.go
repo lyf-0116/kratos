@@ -445,21 +445,42 @@ func (e *HookExecutor) ApplyPendingTraitsChange(
 		previous = s.Identity
 		sess = s
 
-		if identity.HashTraits(json.RawMessage(s.Identity.Traits)) != ptc.OriginalTraitsHash {
-			return identity.ErrConcurrentModification
+		var traitsToApply json.RawMessage
+		if ptc.HasTraitsPatch() {
+			// Merge only the traits delta captured when the pending change was
+			// created onto the identity's current traits. Unrelated trait
+			// changes made since then (e.g. a nickname edit) are preserved and
+			// do not invalidate the pending change.
+			merged, mErr := identity.ApplyTraitsPatch(json.RawMessage(s.Identity.Traits), json.RawMessage(ptc.TraitsPatch))
+			if mErr != nil {
+				return mErr
+			}
+			traitsToApply = merged
+		} else {
+			// Legacy rows written before TraitsPatch existed only carry a full
+			// traits snapshot; keep the strict drift check for those so a stale
+			// snapshot can never silently clobber newer traits.
+			if identity.HashTraits(json.RawMessage(s.Identity.Traits)) != ptc.OriginalTraitsHash {
+				return identity.ErrConcurrentModification
+			}
+			traitsToApply = ptc.ProposedTraits
 		}
 
 		if err := e.d.IdentityManager().UpdateTraits(
-			ctx, ptc.IdentityID, identity.Traits(ptc.ProposedTraits),
+			ctx, ptc.IdentityID, identity.Traits(traitsToApply),
 			identity.ManagerAllowWriteProtectedTraits,
 		); err != nil {
 			return err
 		}
 
-		// The PTC Status column is informational only; the real
-		// single-submit guard is the verification flow state machine
+		// Mark the pending change as completed in the same transaction so
+		// admin listings filtered by "pending" no longer surface it. The
+		// single-submit guard remains the verification flow state machine
 		// (StatePassedChallenge) plus atomic token/code consumption.
-		// We intentionally do not write Status here.
+		ptc.Status = identity.PendingTraitsChangeStatusCompleted
+		if err := e.d.PendingTraitsChangePersister().UpdatePendingTraitsChange(ctx, ptc); err != nil {
+			return err
+		}
 
 		// Re-read the identity after UpdateTraits so the returned
 		// snapshot reflects the freshly-committed state, including any

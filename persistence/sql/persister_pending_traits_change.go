@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/gofrs/uuid"
-	"github.com/pkg/errors"
 
 	"github.com/ory/kratos/identity"
 	"github.com/ory/kratos/persistence/sql/update"
@@ -27,22 +26,11 @@ func (p *Persister) CreatePendingTraitsChange(ctx context.Context, ptc *identity
 	ptc.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
 	ptc.UpdatedAt = ptc.CreatedAt
 
-	if err := sqlcon.HandleError(p.GetConnection(ctx).Create(ptc)); err != nil {
-		if !errors.Is(err, sqlcon.ErrUniqueViolation()) {
-			return err
-		}
-
-		// Race: another concurrent request created a pending change after our delete.
-		// Delete again and retry once.
-		if err := p.DeletePendingTraitsChangesByIdentity(ctx, ptc.IdentityID); err != nil {
-			return err
-		}
-		// TODO(jonas): We could do this on the SQL level with an ON CONFLICT DO UPDATE, but that would require a more complex query and we want to keep the logic in Go for better observability and error handling.
-		if err := sqlcon.HandleError(p.GetConnection(ctx).Create(ptc)); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Multiple pending changes per identity are allowed: each settings
+	// submission creates its own pending change bound to its own verification
+	// flow, and previously issued verification codes must keep resolving to
+	// their own pending change.
+	return sqlcon.HandleError(p.GetConnection(ctx).Create(ptc))
 }
 
 func (p *Persister) GetPendingTraitsChangeByVerificationFlow(ctx context.Context, flowID uuid.UUID) (_ *identity.PendingTraitsChange, err error) {

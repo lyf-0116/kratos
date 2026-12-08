@@ -9,11 +9,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"reflect"
 	"time"
 
 	"github.com/gofrs/uuid"
+	"github.com/pkg/errors"
 
 	"github.com/ory/x/region"
+	"github.com/ory/x/sqlxx"
 )
 
 const (
@@ -52,6 +55,15 @@ type PendingTraitsChange struct {
 
 	// ProposedTraits is the full traits JSON snapshot to apply on successful verification.
 	ProposedTraits json.RawMessage `json:"proposed_traits" db:"proposed_traits"`
+
+	// TraitsPatch is a JSON merge patch (RFC 7386 style) capturing only the
+	// traits delta between the identity's traits at creation time and the
+	// proposed traits. At apply time it is merged onto the identity's
+	// then-current traits, so unrelated trait changes made after the pending
+	// change was created neither invalidate the pending change nor get
+	// clobbered by it. NULL for rows written before this column existed;
+	// those fall back to the strict full-snapshot apply.
+	TraitsPatch sqlxx.NullJSONRawMessage `json:"-" db:"traits_patch" faker:"-"`
 
 	// VerificationFlowID links this pending change to the verification flow that must complete.
 	VerificationFlowID uuid.UUID `json:"verification_flow_id" db:"verification_flow_id"`
@@ -93,6 +105,13 @@ func (p *PendingTraitsChange) DeliveryVia() string {
 	return p.NewAddressVia
 }
 
+// HasTraitsPatch reports whether the pending change carries a traits patch.
+// Rows written before the traits_patch column existed have NULL here, which
+// the database driver surfaces as the JSON literal "null".
+func (p *PendingTraitsChange) HasTraitsPatch() bool {
+	return len(p.TraitsPatch) > 0 && string(p.TraitsPatch) != "null"
+}
+
 // HashTraits returns a hex-encoded SHA-256 hash of the JSON-compacted traits.
 // Used to detect concurrent identity modifications between pending change
 // creation and application.
@@ -104,6 +123,110 @@ func HashTraits(traits json.RawMessage) string {
 	}
 	h := sha256.Sum256(buf.Bytes())
 	return hex.EncodeToString(h[:])
+}
+
+// traitsNoChange is a sentinel returned by diffTraitsValue when two values are
+// equal and the diff emits nothing for them.
+var traitsNoChange = &struct{}{}
+
+// DiffTraits computes a JSON merge patch (RFC 7386 style) that transforms
+// original into proposed. Applying the result with ApplyTraitsPatch to the
+// original document yields the proposed document.
+func DiffTraits(original, proposed json.RawMessage) (json.RawMessage, error) {
+	var o, p any
+	if len(original) > 0 {
+		if err := json.Unmarshal(original, &o); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	if len(proposed) > 0 {
+		if err := json.Unmarshal(proposed, &p); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	d := diffTraitsValue(o, p)
+	if d == traitsNoChange {
+		d = map[string]any{}
+	}
+	out, err := json.Marshal(d)
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return out, nil
+}
+
+func diffTraitsValue(original, proposed any) any {
+	om, oOK := original.(map[string]any)
+	pm, pOK := proposed.(map[string]any)
+	if oOK && pOK {
+		out := make(map[string]any, len(pm))
+		for k, pv := range pm {
+			if ov, exists := om[k]; exists {
+				if d := diffTraitsValue(ov, pv); d != traitsNoChange {
+					out[k] = d
+				}
+			} else {
+				out[k] = pv
+			}
+		}
+		for k := range om {
+			if _, exists := pm[k]; !exists {
+				out[k] = nil
+			}
+		}
+		if len(out) == 0 {
+			return traitsNoChange
+		}
+		return out
+	}
+	if reflect.DeepEqual(original, proposed) {
+		return traitsNoChange
+	}
+	return proposed
+}
+
+// ApplyTraitsPatch merges a patch produced by DiffTraits onto the current
+// traits document and returns the merged document.
+func ApplyTraitsPatch(current, patch json.RawMessage) (json.RawMessage, error) {
+	var c, p any
+	if len(current) > 0 {
+		if err := json.Unmarshal(current, &c); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	if len(patch) > 0 {
+		if err := json.Unmarshal(patch, &p); err != nil {
+			return nil, errors.WithStack(err)
+		}
+	}
+	out, err := json.Marshal(mergeTraitsPatch(c, p))
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return out, nil
+}
+
+func mergeTraitsPatch(target, patch any) any {
+	pm, ok := patch.(map[string]any)
+	if !ok {
+		return patch
+	}
+	tm, ok := target.(map[string]any)
+	if !ok {
+		tm = map[string]any{}
+	}
+	out := make(map[string]any, len(tm)+len(pm))
+	for k, v := range tm {
+		out[k] = v
+	}
+	for k, pv := range pm {
+		if pv == nil {
+			delete(out, k)
+			continue
+		}
+		out[k] = mergeTraitsPatch(tm[k], pv)
+	}
+	return out
 }
 
 // PendingTraitsChangePersister handles CRUD for pending traits changes.

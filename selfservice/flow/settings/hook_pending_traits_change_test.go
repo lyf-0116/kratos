@@ -28,6 +28,7 @@ import (
 	"github.com/ory/kratos/session"
 	"github.com/ory/kratos/x"
 	"github.com/ory/kratos/x/nosurfx"
+	"github.com/ory/x/sqlxx"
 )
 
 // applyPTCFixture holds a wired-up registry plus a minimal set of persisted
@@ -175,6 +176,125 @@ func TestApplyPendingTraitsChange_NIDMismatch(t *testing.T) {
 	_, err := fx.reg.SettingsHookExecutor().ApplyPendingTraitsChange(req.Context(), rw, req, fx.ptc)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, settings.ErrPendingTraitsChangeSessionInvalid)
+}
+
+// TestApplyPendingTraitsChange_PatchMergesOntoCurrentTraits covers the
+// "change address, then change nickname, then click the email link" combo:
+// an unrelated traits change after the pending change was created must
+// neither invalidate the pending change nor be reverted by it.
+func TestApplyPendingTraitsChange_PatchMergesOntoCurrentTraits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fx := newApplyPTCFixture(t)
+
+	// The pending change carries only the traits delta from its own
+	// submission (email: original -> new).
+	patch, err := identity.DiffTraits(
+		json.RawMessage(`{"email":"original@example.com"}`),
+		json.RawMessage(`{"email":"new@example.com"}`),
+	)
+	require.NoError(t, err)
+	fx.ptc.TraitsPatch = sqlxx.NullJSONRawMessage(patch)
+	require.NoError(t, fx.reg.PendingTraitsChangePersister().UpdatePendingTraitsChange(ctx, fx.ptc))
+
+	// The user edits an unrelated trait (nickname) after the pending change
+	// was created.
+	drifted, err := fx.reg.IdentityPool().GetIdentity(ctx, fx.identity.ID, identity.ExpandDefault)
+	require.NoError(t, err)
+	drifted.Traits = identity.Traits(`{"email":"original@example.com","stringy":"nickname-two"}`)
+	require.NoError(t, fx.reg.IdentityManager().Update(ctx, drifted, identity.ManagerAllowWriteProtectedTraits))
+
+	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	rw := httptest.NewRecorder()
+
+	updated, err := fx.reg.SettingsHookExecutor().ApplyPendingTraitsChange(req.Context(), rw, req, fx.ptc)
+	require.NoError(t, err, "unrelated traits drift must not invalidate a patch-carrying pending change")
+	require.NotNil(t, updated)
+
+	assert.JSONEq(t, `{"email":"new@example.com","stringy":"nickname-two"}`, string(updated.Traits),
+		"the address delta must be applied while the unrelated nickname change is preserved")
+
+	// The pending change must be marked completed, so admin listings filtered
+	// by "pending" no longer surface it.
+	_, err = fx.reg.PendingTraitsChangePersister().GetPendingTraitsChangeByVerificationFlow(ctx, fx.ptc.VerificationFlowID)
+	require.Error(t, err, "completed pending change must not be returned as pending")
+}
+
+// TestApplyPendingTraitsChange_TwoPendingChangesBothApply covers the
+// "submit two address changes in a row" combo: both pending changes stay
+// resolvable and each applies its own delta.
+func TestApplyPendingTraitsChange_TwoPendingChangesBothApply(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fx := newApplyPTCFixture(t)
+
+	patch1, err := identity.DiffTraits(
+		json.RawMessage(`{"email":"original@example.com"}`),
+		json.RawMessage(`{"email":"new@example.com"}`),
+	)
+	require.NoError(t, err)
+	fx.ptc.TraitsPatch = sqlxx.NullJSONRawMessage(patch1)
+	require.NoError(t, fx.reg.PendingTraitsChangePersister().UpdatePendingTraitsChange(ctx, fx.ptc))
+
+	// Second submission: same identity, new verification flow, second pending
+	// change for a different new address.
+	vf2, err := verification.NewFlow(fx.reg, time.Hour, nosurfx.FakeCSRFToken,
+		httptest.NewRequest(http.MethodGet, "/verification", nil), nil, flow.TypeBrowser)
+	require.NoError(t, err)
+	vf2.State = flow.StateEmailSent
+	require.NoError(t, fx.reg.VerificationFlowPersister().CreateVerificationFlow(ctx, vf2))
+
+	patch2, err := identity.DiffTraits(
+		json.RawMessage(`{"email":"original@example.com"}`),
+		json.RawMessage(`{"email":"second@example.com"}`),
+	)
+	require.NoError(t, err)
+	ptc2 := &identity.PendingTraitsChange{
+		ID:                   x.NewUUID(),
+		IdentityID:           fx.identity.ID,
+		NewAddressValue:      "second@example.com",
+		NewAddressVia:        string(identity.AddressTypeEmail),
+		OriginalTraitsHash:   fx.ptc.OriginalTraitsHash,
+		ProposedTraits:       json.RawMessage(`{"email":"second@example.com"}`),
+		TraitsPatch:          sqlxx.NullJSONRawMessage(patch2),
+		VerificationFlowID:   vf2.ID,
+		Status:               identity.PendingTraitsChangeStatusPending,
+		SessionID:            fx.ptc.SessionID,
+		OriginSettingsFlowID: fx.ptc.OriginSettingsFlowID,
+	}
+	require.NoError(t, fx.reg.PendingTraitsChangePersister().CreatePendingTraitsChange(ctx, ptc2),
+		"a second pending change for the same identity must be storable")
+
+	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
+
+	updated1, err := fx.reg.SettingsHookExecutor().ApplyPendingTraitsChange(req.Context(), httptest.NewRecorder(), req, fx.ptc)
+	require.NoError(t, err, "first pending change must still apply after the second was created")
+	assert.JSONEq(t, `{"email":"new@example.com"}`, string(updated1.Traits))
+
+	updated2, err := fx.reg.SettingsHookExecutor().ApplyPendingTraitsChange(req.Context(), httptest.NewRecorder(), req, ptc2)
+	require.NoError(t, err, "second pending change must apply as well")
+	assert.JSONEq(t, `{"email":"second@example.com"}`, string(updated2.Traits))
+}
+
+// TestApplyPendingTraitsChange_LegacySnapshotStillGuarded locks in the
+// fallback for rows written before TraitsPatch existed: they only carry a
+// full traits snapshot, so the strict drift check still applies to them.
+func TestApplyPendingTraitsChange_LegacySnapshotStillGuarded(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fx := newApplyPTCFixture(t)
+
+	drifted, err := fx.reg.IdentityPool().GetIdentity(ctx, fx.identity.ID, identity.ExpandDefault)
+	require.NoError(t, err)
+	drifted.Traits = identity.Traits(`{"email":"original@example.com","stringy":"nickname-two"}`)
+	require.NoError(t, fx.reg.IdentityManager().Update(ctx, drifted, identity.ManagerAllowWriteProtectedTraits))
+
+	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	rw := httptest.NewRecorder()
+
+	_, err = fx.reg.SettingsHookExecutor().ApplyPendingTraitsChange(req.Context(), rw, req, fx.ptc)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, identity.ErrConcurrentModification)
 }
 
 // TestApplyPendingTraitsChange_WebhookReceivesOriginFlow asserts that the

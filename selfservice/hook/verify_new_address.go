@@ -27,6 +27,7 @@ import (
 	"github.com/ory/x/httpx"
 	"github.com/ory/x/otelx"
 	"github.com/ory/x/sqlcon"
+	"github.com/ory/x/sqlxx"
 )
 
 var _ settings.PostHookPrePersistExecutor = new(VerifyNewAddress)
@@ -127,8 +128,13 @@ func (e *VerifyNewAddress) execute(
 		return errors.WithStack(settings.ErrHookAbortFlow)
 	}
 
-	// Delete any existing pending changes for this identity.
-	if err := e.r.PendingTraitsChangePersister().DeletePendingTraitsChangesByIdentity(ctx, original.ID); err != nil {
+	// Compute the traits delta introduced by this submission. It is stored on
+	// the pending change and merged onto the identity's current traits at
+	// apply time, so unrelated trait changes made in the meantime (e.g. a
+	// nickname edit) neither invalidate this pending change nor get reverted
+	// by it.
+	traitsPatch, err := identity.DiffTraits(json.RawMessage(original.Traits), json.RawMessage(proposed.Traits))
+	if err != nil {
 		return err
 	}
 
@@ -184,6 +190,7 @@ func (e *VerifyNewAddress) execute(
 		NewAddressVia:        addr.Via,
 		OriginalTraitsHash:   identity.HashTraits(json.RawMessage(original.Traits)),
 		ProposedTraits:       json.RawMessage(proposed.Traits),
+		TraitsPatch:          sqlxx.NullJSONRawMessage(traitsPatch),
 		VerificationFlowID:   verificationFlow.ID,
 		Status:               identity.PendingTraitsChangeStatusPending,
 	}
